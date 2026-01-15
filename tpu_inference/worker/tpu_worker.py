@@ -34,6 +34,8 @@ from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.runner.kv_cache import get_attention_page_size_bytes
 from tpu_inference.runner.tpu_runner import TPUModelRunner
+from tpu_inference.models.common import model_loader
+from tpu_inference.models.vllm import vllm_model_wrapper
 
 logger = init_logger(__name__)
 
@@ -450,7 +452,18 @@ class TPUWorker:
                                                reshard_fn=reshard_fn)
 
     def shutdown(self) -> None:
-        return
+        print('HAN shutdown')
+        print('HAN funcs_to_export: ', len(model_loader.funcs_to_export))
+        print('HAN funcs_to_export: ', len(vllm_model_wrapper.args_to_export))
+        for name, func in model_loader.funcs_to_export.items():
+            for state, args in vllm_model_wrapper.args_to_export[name]:
+                if name == 'compute_logits_func':
+                    shape = args[0].shape[0]
+                else:
+                    shape = args[1].shape[0]
+                file_name = os.path.join('/pd/tmp', f'{name}.{shape}.jax')
+                print('HAN save jax func: ', name)
+                model_loader.save_jax_func(file_name, func, (state, *args), {})
 
     # Ray executor do not need handshake metadata
     # as we pass the kv_parameters through proxy server

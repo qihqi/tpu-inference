@@ -1,5 +1,5 @@
 import functools
-from typing import Any, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 
 import jax
 import torch
@@ -67,6 +67,99 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
         "registered in tpu-inference. Falling back to vLLM-native "
         f"Pytorch definition. JAX-native architectures: {list(_MODEL_REGISTRY.keys())}"
     )
+
+import threading
+export_lock = threading.Lock()
+
+import jax.export
+
+from tpu_inference.layers.common.attention_metadata import AttentionMetadata
+
+
+def _serialize_aux_data(aux_data: Any) -> bytes:
+    return b""
+
+def _deserialize_aux_data(serialized_data: bytes) -> Any:
+    return ()
+
+jax.export.register_pytree_node_serialization(
+    AttentionMetadata, serialized_name='AttentionMetadata', 
+    serialize_auxdata=_serialize_aux_data, deserialize_auxdata=_deserialize_aux_data)
+
+# name to func and args
+funcs_to_export = {}
+from collections import defaultdict
+args_to_export = defaultdict(list)
+
+def save_jax_func(path: str, func, args: tuple, kwargs: dict):
+    exported = jax.export.export(func)(*args, **kwargs)
+    with open(path, 'wb') as f:
+        f.write(exported.serialize())
+    with open(path + '.mlir', 'w') as f:
+        f.write(exported.mlir_module())
+
+import os
+class ModelBackedByFiles:
+
+    def __init__(self, path: str):
+        self.files = {}
+        self.files['compute_logits_func'] = {}
+        self.files['model_fn'] = {}
+        for filename in os.listdir(path):
+            if filename.endswith('.jax'):
+                name, size, _ = filename.split('.')
+                size = int(size)
+                fullname = os.path.join(path, filename)
+                with open(fullname, 'rb') as f:
+                    self.files[name][size] = jax.export.deserialize(f.read())
+
+    @functools.partial(
+        jax.jit,
+        donate_argnames=("kv_caches", ),
+        compiler_options={
+            "xla_tpu_all_gather_collective_matmul_mode":
+            "post_spmd_conservative",
+            "xla_tpu_reduce_scatter_collective_matmul_mode":
+            "post_spmd_conservative"
+        },
+        static_argnames=("self", "layer_name_to_kvcache_index", "is_first_rank",
+                            "is_last_rank"),
+    )
+    def step_fun(
+        self,
+        params_and_buffers: Any,  # This has been wrapped into torchax TorchValue
+        kv_caches: List[jax.Array],
+        input_ids: Optional[jax.Array],
+        attn_metadata: AttentionMetadata,
+        input_embeds: Optional[jax.Array],
+        input_positions: jax.Array,
+        layer_name_to_kvcache_index: Sequence[Tuple[str, int]],
+        lora_metadata: Optional[dict[str, Any]],
+        intermediate_tensors: Optional[Any] = None,
+        is_first_rank: bool = True,
+        is_last_rank: bool = True,
+    ): 
+        print(f"HAN input isds is {input_ids}")
+        size = input_ids.shape[0]
+        return self.files['model_fn'][size].call(
+            params_and_buffers, 
+            kv_caches, 
+            input_ids, 
+            attn_metadata, 
+            input_embeds, 
+            input_positions, 
+            lora_metadata, 
+            intermediate_tensors)
+    
+    def compute_logits_func(
+        self,
+        state,
+        hidden_states,
+        lora_metadata,
+    ):
+        size = hidden_states.shape[0]
+        return self.files['compute_logits_func'][size].call(
+            state, hidden_states, lora_metadata)
 
 
 def _get_nnx_model(
@@ -238,6 +331,8 @@ def get_flax_model(
     # https://flax.readthedocs.io/en/latest/guides/performance.html
     graphdef, state = nnx.split(jit_model)
 
+    global funcs_to_export
+    global args_to_export
     @functools.partial(
         jax.jit,
         out_shardings=(
@@ -251,6 +346,18 @@ def get_flax_model(
         ),  #7 is layer_name_to_kvcache_index, 10 is is_first_rank, 11 is is_last_rank
     )
     def run_model(graphdef, state, *args):
+        global args_to_export 
+        print(f"HAN run_model args: ==== ")
+        # import sys
+        # sys.stdin = open(0)
+        # breakpoint()
+        print('HAN input_ids: ', args[1])
+        print('HAN attention_metadata: ', args[2].__dict__)
+        print('HAN inputs_embeds: ', args[3])
+        print('HAN input_positions: ', args[4])
+
+        args_to_export['run_model'].append((state, args))
+        print('HAN funcs_to_export: ', len(funcs_to_export))
         model = nnx.merge(graphdef, state)
         return model(*args)
 
@@ -263,7 +370,12 @@ def get_flax_model(
         out_shardings=(logits_sharding),
     )
     def run_compute_logits(graphdef, state, *args):
+        global funcs_to_export
+        print(f"HAN run_compute_logits args: ==== ")
+        print('HAN hidden_state: ', args[0])
+        print('HAN lora_metadata: ', args[1])
         model = nnx.merge(graphdef, state)
+        args_to_export['run_compute_logits'].append((state, args))
         hidden_state, *_ = args
         return model.compute_logits(hidden_state)
 
@@ -298,6 +410,8 @@ def get_flax_model(
                                            None)
     model_fn = functools.partial(run_model, graphdef)
     compute_logits_fn = functools.partial(run_compute_logits, graphdef)
+    funcs_to_export['run_model'] = model_fn
+    funcs_to_export['run_compute_logits'] = compute_logits_fn
     get_multimodal_embeddings_fn = functools.partial(
         run_get_multimodal_embeddings, graphdef)
     get_input_embeddings_fn = functools.partial(run_get_input_embeddings,
@@ -336,9 +450,19 @@ def get_vllm_model(
     )
     params, lora_manager = model.load_weights()
 
-    jit_model = model.jit_step_func()
-    compute_logits_fn = model.jit_compute_logits_func()
-    # the model needs to be returned because lora weights are neither torch.nn.parameter nor torch.nn.buffer. After we load the lora weights and set it to the torch.nn.Module, we can shard it and move it to TPU.
+    if os.environ.get('HAN_MODEL_BACKED_BY_FILES_PATH', '') != '':
+        model_backed_by_files = ModelBackedByFiles(os.environ['HAN_MODEL_BACKED_BY_FILES_PATH'])
+        jit_model = model_backed_by_files.step_fun
+        compute_logits_fn = model_backed_by_files.compute_logits_func
+    else:
+        jit_model = model.jit_step_func()
+        compute_logits_fn = model.jit_compute_logits_func()
+        # the model needs to be returned because lora weights are neither torch.nn.parameter nor torch.nn.buffer. After we load the lora weights and set it to the torch.nn.Module, we can shard it and move it to TPU.
+        global funcs_to_export
+        funcs_to_export = {
+            'model_fn': jit_model,
+            'compute_logits_func': compute_logits_fn,
+        }
     combine_hidden_states_fn = None
     return jit_model, compute_logits_fn, combine_hidden_states_fn, None, params, lora_manager, model
 

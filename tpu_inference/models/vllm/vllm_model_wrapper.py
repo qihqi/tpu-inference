@@ -41,16 +41,27 @@ class _VllmRunner(torch.nn.Module):
         super().__init__()
         self.vllm_model = vllm_model
 
-    def forward(self, **kwargs) -> torch.Tensor:
-        if "hidden_state" in kwargs:
-            return self.compute_logits(kwargs["hidden_state"])
-        else:
-            return self.compute_hidden_state(
-                kwargs["input_ids"],
-                kwargs["positions"],
-                kwargs["intermediate_tensors"],
-                kwargs["inputs_embeds"],
+    def forward(
+        self,
+        *,
+        hidden_state: Optional[torch.Tensor] = None,
+        input_ids: Optional[torch.Tensor] = None,
+        positions: Optional[torch.Tensor] = None,
+        intermediate_tensors: Optional[IntermediateTensors] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if hidden_state is not None:
+            return self.compute_logits(hidden_state)
+        if input_ids is None or positions is None:
+            raise ValueError(
+                "input_ids and positions must be provided when hidden_state is None"
             )
+        return self.compute_hidden_state(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+        )
 
     def compute_hidden_state(
         self,
@@ -66,6 +77,9 @@ class _VllmRunner(torch.nn.Module):
     def compute_logits(self, hidden_state: torch.Tensor) -> torch.Tensor:
         return self.vllm_model.compute_logits(hidden_state)
 
+
+from collections import defaultdict
+args_to_export = defaultdict(list)
 
 class VllmModelWrapper:
     """ Wraps a vLLM Pytorch model and let it run on the JAX engine. """
@@ -150,7 +164,7 @@ class VllmModelWrapper:
         return jax_view(params_and_buffers), lora_manager
 
     def jit_step_func(self):
-
+        global args_to_export
         @functools.partial(
             jax.jit,
             donate_argnames=("kv_caches", ),
@@ -164,19 +178,24 @@ class VllmModelWrapper:
                              "is_last_rank"),
         )
         def step_fun(
-            params_and_buffers,  # This has been wrapped into torchax TorchValue
+            params_and_buffers: Any,  # This has been wrapped into torchax TorchValue
             kv_caches: List[jax.Array],
-            input_ids: jax.Array,
+            input_ids: Optional[jax.Array],
             attn_metadata: AttentionMetadata,
-            input_embeds: jax.Array,
+            input_embeds: Optional[jax.Array],
             input_positions: jax.Array,
             layer_name_to_kvcache_index: Sequence[Tuple[str, int]],
-            lora_metadata,
-            intermediate_tensors: JaxIntermediateTensors = None,
+            lora_metadata: Optional[dict[str, Any]],
+            intermediate_tensors: Optional[JaxIntermediateTensors] = None,
             is_first_rank: bool = True,
             is_last_rank: bool = True,
-            *args,
-        ) -> Tuple[List[jax.Array], jax.Array]:
+        ) -> Tuple[List[jax.Array], jax.Array | JaxIntermediateTensors, list[Any]]:
+            global args_to_export
+            args_to_export['model_fn'].append(
+                (params_and_buffers,
+                 (kv_caches, input_ids, attn_metadata, input_embeds,
+                  input_positions, layer_name_to_kvcache_index, lora_metadata,
+                  intermediate_tensors, is_first_rank, is_last_rank)))
             layer_name_to_kvcache_index = dict(layer_name_to_kvcache_index)
             lora_metadata = torch_view(lora_metadata)
             with torchax.default_env(), set_vllm_model_wrapper_context(
@@ -228,6 +247,10 @@ class VllmModelWrapper:
             hidden_states: jax.Array,
             lora_metadata,
         ) -> jax.Array:
+            global args_to_export
+            args_to_export['compute_logits_func'].append(
+                (params_and_buffers, 
+                (hidden_states, lora_metadata)))
             lora_metadata = torch_view(lora_metadata)
             with torchax.default_env(), set_vllm_model_wrapper_context(
                     kv_caches=None, mesh=self.mesh):

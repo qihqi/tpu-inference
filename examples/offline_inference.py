@@ -8,7 +8,7 @@ from vllm import LLM, EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from tpu_inference.core import disagg_utils
-
+from tpu_inference.models.common import model_loader
 
 def create_parser():
     parser = FlexibleArgumentParser()
@@ -100,6 +100,8 @@ def main(args: dict):
         generated_text = output.outputs[0].text
         print(f"Prompt: {prompt!r}\nGenerated text: {generated_text!r}")
         print("-" * 50)
+
+    print('HAN funcs_to_export: ', model_loader.funcs_to_export)
 
 
 if __name__ == "__main__":
