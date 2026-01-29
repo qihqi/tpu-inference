@@ -1011,6 +1011,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
     @functools.partial(jax.jit, static_argnums=(0, ))
     def _select_from_array_fn(self, array, indices_to_select):
 
+        # import sys
+        # sys.stdin = open(0)
+        # import pdb; pdb.set_trace()
+
         def select_local_fn(local_array, local_indices):
             return local_array[local_indices]
 

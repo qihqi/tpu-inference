@@ -2,6 +2,7 @@ import functools
 from typing import Any, List, Optional, Sequence, Tuple
 
 import jax
+import jax.numpy as jnp
 import torch
 from flax import nnx
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -74,6 +75,7 @@ export_lock = threading.Lock()
 import jax.export
 
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
+from typing import Any
 
 
 def _serialize_aux_data(aux_data: Any) -> bytes:
@@ -103,7 +105,7 @@ class ModelBackedByFiles:
 
     def __init__(self, path: str):
         self.files = {}
-        self.files['compute_logits_func'] = {}
+        self.files['compute_logits_fn'] = {}
         self.files['model_fn'] = {}
         for filename in os.listdir(path):
             if filename.endswith('.jax'):
@@ -112,6 +114,10 @@ class ModelBackedByFiles:
                 fullname = os.path.join(path, filename)
                 with open(fullname, 'rb') as f:
                     self.files[name][size] = jax.export.deserialize(f.read())
+
+
+    def state(self):
+        return jnp.zeros((), dtype=jnp.float32.dtype)
 
     @functools.partial(
         jax.jit,
@@ -140,16 +146,50 @@ class ModelBackedByFiles:
         is_last_rank: bool = True,
     ): 
         print(f"HAN input isds is {input_ids}")
+        
         size = input_ids.shape[0]
-        return self.files['model_fn'][size].call(
+
+        # import sys
+        # sys.stdin = open(0)
+        # import pdb; pdb.set_trace()
+
+        kv_caches = kv_caches[:4]
+        kv_caches = [kv_cache[:22022] for kv_cache in kv_caches]
+
+        #NOTE: for some reason type(attn_metadata) is dict [str -> AttentionMetadata]
+
+        # fake_attn_metadata = AttentionMetadata(
+        #     input_positions=jnp.zeros((input_size,), jnp.int32),
+        #     block_tables=jnp.zeros((input_size,), jnp.int32),
+        #     seq_lens=jnp.zeros((input_size,), jnp.int32),
+        #     query_start_loc=jnp.zeros((input_size + 1,), jnp.int32),
+        #     request_distribution=jnp.zeros((3,), jnp.int32),
+        # )
+
+        def fix_shape(x, target_len):
+            if x.shape[0] < target_len:
+                return jnp.concatenate([x, jnp.zeros((target_len - x.shape[0],) + x.shape[1:], x.dtype)], axis=0)
+            else:
+                return x[:target_len]
+
+
+        attn_metadata2 = next(iter(attn_metadata.values()))
+        attn_metadata2.input_positions = fix_shape(attn_metadata2.input_positions, size)   
+        attn_metadata2.block_tables = fix_shape(attn_metadata2.block_tables, size)
+        attn_metadata2.seq_lens = fix_shape(attn_metadata2.seq_lens, size)
+        attn_metadata2.query_start_loc = fix_shape(attn_metadata2.query_start_loc, size + 1)
+        attn_metadata2.request_distribution = fix_shape(attn_metadata2.request_distribution, 3)
+        # NOTE the order
+        x, kv_caches = self.files['model_fn'][size].call(
             params_and_buffers, 
             kv_caches, 
             input_ids, 
-            attn_metadata, 
+            attn_metadata2, 
             input_embeds, 
             input_positions, 
             lora_metadata, 
             intermediate_tensors)
+        return kv_caches, x, []
     
     def compute_logits_func(
         self,
@@ -158,8 +198,12 @@ class ModelBackedByFiles:
         lora_metadata,
     ):
         size = hidden_states.shape[0]
-        return self.files['compute_logits_func'][size].call(
+        # float32 to bfloat16?? why do we need to do this?
+        hidden_states = hidden_states.astype(jnp.bfloat16)
+        result = self.files['compute_logits_fn'][size].call(
             state, hidden_states, lora_metadata)
+        print(f"HAN compute_logits_func result: {result}")
+        return result
 
 
 def _get_nnx_model(
@@ -448,12 +492,13 @@ def get_vllm_model(
         rng=rng,
         mesh=mesh,
     )
-    params, lora_manager = model.load_weights()
 
+    params, lora_manager = model.load_weights()
     if os.environ.get('HAN_MODEL_BACKED_BY_FILES_PATH', '') != '':
         model_backed_by_files = ModelBackedByFiles(os.environ['HAN_MODEL_BACKED_BY_FILES_PATH'])
         jit_model = model_backed_by_files.step_fun
         compute_logits_fn = model_backed_by_files.compute_logits_func
+        params = model_backed_by_files.state()
     else:
         jit_model = model.jit_step_func()
         compute_logits_fn = model.jit_compute_logits_func()

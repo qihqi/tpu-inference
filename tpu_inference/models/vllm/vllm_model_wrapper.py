@@ -191,11 +191,16 @@ class VllmModelWrapper:
             is_last_rank: bool = True,
         ) -> Tuple[List[jax.Array], jax.Array | JaxIntermediateTensors, list[Any]]:
             global args_to_export
-            args_to_export['model_fn'].append(
-                (params_and_buffers,
-                 (kv_caches, input_ids, attn_metadata, input_embeds,
-                  input_positions, layer_name_to_kvcache_index, lora_metadata,
-                  intermediate_tensors, is_first_rank, is_last_rank)))
+
+            # import sys
+            # sys.stdin = open(0)
+            # import pdb; pdb.set_trace()
+
+            # args_to_export['model_fn'].append(
+            #     (params_and_buffers,
+            #      (kv_caches, input_ids, attn_metadata, input_embeds,
+            #       input_positions, layer_name_to_kvcache_index, lora_metadata,
+            #       intermediate_tensors, is_first_rank, is_last_rank)))
             layer_name_to_kvcache_index = dict(layer_name_to_kvcache_index)
             lora_metadata = torch_view(lora_metadata)
             with torchax.default_env(), set_vllm_model_wrapper_context(
@@ -231,6 +236,8 @@ class VllmModelWrapper:
                 output = JaxIntermediateTensors.from_torch(output_from_torch)
             else:
                 output = jax_view(output_from_torch)
+
+            print(f"HAN output: {output}")
             return new_kv_caches, output, []
 
         return step_fun
@@ -266,6 +273,9 @@ class VllmModelWrapper:
                 )
                 replace_lora_metadata(self.model, original_lora_metadata,
                                       self.vllm_config.lora_config)
+            import sys
+            sys.stdin = open(0)
+            import pdb; pdb.set_trace()
             return jax_view(logits)
 
         return compute_logits_func
